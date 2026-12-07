@@ -12,6 +12,7 @@ const PORT = process.env.PORT || 3000;
 const WORLD_W = 2000;
 const WORLD_H = 1400;
 const MATCH_DURATION = 210; // 03:30
+const VOTE_DURATION = 30;   // 30 saniye oylama süresi
 
 const ROOM_ZONES = [
   { x: 170, y: 210 },
@@ -72,11 +73,23 @@ function getLobbyPayload(room) {
   };
 }
 
+function clearMeetingTimers(room) {
+  if (room.meetingStartTimeout) {
+    clearTimeout(room.meetingStartTimeout);
+    room.meetingStartTimeout = null;
+  }
+  if (room.voteInterval) {
+    clearInterval(room.voteInterval);
+    room.voteInterval = null;
+  }
+}
+
 function endMatch(room, reason) {
   if (!room.started) return;
   room.started = false;
   room.meetingActive = false;
   room.meetingVotes = {};
+  clearMeetingTimers(room);
   if (room.timerInterval) {
     clearInterval(room.timerInterval);
     room.timerInterval = null;
@@ -86,7 +99,7 @@ function endMatch(room, reason) {
 
 function checkWinConditions(room) {
   if (!room.started) return false;
-  const alivePlayers = Object.values(room.players).filter((p) => p.alive);
+  const alivePlayers = Object.values(room.players).filter((p) => p.alive !== false);
   const aliveZombies = alivePlayers.filter((p) => p.role === "zombie");
   const aliveSurvivors = alivePlayers.filter((p) => p.role === "survivor");
 
@@ -101,6 +114,57 @@ function checkWinConditions(room) {
   return false;
 }
 
+function finalizeMeeting(room, timedOut = false) {
+  if (!room.started || !room.meetingActive) return;
+  clearMeetingTimers(room);
+  room.meetingActive = false;
+
+  const counts = {};
+  Object.values(room.meetingVotes).forEach((v) => {
+    if (v && v !== "SKIP") {
+      counts[v] = (counts[v] || 0) + 1;
+    }
+  });
+
+  let topId = null;
+  let maxVotes = 0;
+  let tie = false;
+
+  Object.entries(counts).forEach(([id, c]) => {
+    if (c > maxVotes) {
+      maxVotes = c;
+      topId = id;
+      tie = false;
+    } else if (c === maxVotes) {
+      tie = true;
+    }
+  });
+
+  const finalVotes = { ...room.meetingVotes };
+  room.meetingVotes = {};
+
+  if (!tie && topId && room.players[topId]) {
+    room.players[topId].alive = false;
+    const ejectedName = room.players[topId].name;
+    io.to(room.code).emit("playerEjected", {
+      ejectedId: topId,
+      ejectedName,
+      votes: finalVotes,
+      message: `${ejectedName} en çok oyu alarak (${maxVotes} oy) elendi!`
+    });
+    checkWinConditions(room);
+  } else {
+    io.to(room.code).emit("playerEjected", {
+      ejectedId: null,
+      ejectedName: null,
+      votes: finalVotes,
+      message: timedOut
+        ? "30 saniyelik oylama süresi doldu; kimse elenmedi."
+        : "Oylar eşit çıktı veya pas geçildi; kimse elenmedi."
+    });
+  }
+}
+
 io.on("connection", (socket) => {
   socket.on("createRoom", ({ name, map } = {}) => {
     const cleanName = (name || "Oyuncu").toString().trim().slice(0, 18) || "Oyuncu";
@@ -112,9 +176,12 @@ io.on("connection", (socket) => {
       map: map || "lab",
       started: false,
       timeLeft: MATCH_DURATION,
+      voteTimeLeft: VOTE_DURATION,
       tasks: [],
       meetingActive: false,
       meetingVotes: {},
+      meetingStartTimeout: null,
+      voteInterval: null,
       timerInterval: null,
       players: {}
     };
@@ -179,16 +246,17 @@ io.on("connection", (socket) => {
       p.aim = 0;
     });
 
+    clearMeetingTimers(room);
     room.started = true;
     room.timeLeft = MATCH_DURATION;
+    room.voteTimeLeft = VOTE_DURATION;
     room.tasks = createTasks();
     room.meetingActive = false;
     room.meetingVotes = {};
 
     if (room.timerInterval) clearInterval(room.timerInterval);
     room.timerInterval = setInterval(() => {
-      if (!room.started) return;
-      if (room.meetingActive) return;
+      if (!room.started || room.meetingActive) return;
 
       room.timeLeft -= 1;
       io.to(room.code).emit("timeUpdate", room.timeLeft);
@@ -209,7 +277,7 @@ io.on("connection", (socket) => {
     const room = rooms[socket.roomCode];
     if (!room || !room.started || room.meetingActive) return;
     const p = room.players[socket.id];
-    if (!p || !p.alive) return;
+    if (!p || p.alive === false) return;
 
     if (typeof x === "number" && typeof y === "number") {
       p.x = Math.max(28, Math.min(WORLD_W - 28, x));
@@ -231,7 +299,7 @@ io.on("connection", (socket) => {
     const room = rooms[socket.roomCode];
     if (!room || !room.started || room.meetingActive) return;
     const p = room.players[socket.id];
-    if (!p || !p.alive || p.role !== "survivor") return;
+    if (!p || p.alive === false || p.role !== "survivor") return;
 
     const task = room.tasks.find((t) => t.id === taskId);
     if (!task || task.done) return;
@@ -249,7 +317,7 @@ io.on("connection", (socket) => {
     if (!room || !room.started || room.meetingActive) return;
     const killer = room.players[socket.id];
     const victim = room.players[victimId];
-    if (!killer || !victim || !killer.alive || !victim.alive) return;
+    if (!killer || !victim || killer.alive === false || victim.alive === false) return;
     if (killer.role !== "zombie" || victim.role !== "survivor") return;
 
     const dist = Math.hypot(killer.x - victim.x, killer.y - victim.y);
@@ -264,64 +332,50 @@ io.on("connection", (socket) => {
     const room = rooms[socket.roomCode];
     if (!room || !room.started || room.meetingActive) return;
     const caller = room.players[socket.id];
-    if (!caller || !caller.alive) return;
+    if (!caller || caller.alive === false) return;
 
+    clearMeetingTimers(room);
     room.meetingActive = true;
     room.meetingVotes = {};
-    io.to(room.code).emit("emergencyMeeting", { callerName: caller.name });
+    room.voteTimeLeft = VOTE_DURATION;
+
+    io.to(room.code).emit("emergencyMeeting", {
+      callerName: caller.name,
+      voteDuration: VOTE_DURATION,
+      players: Object.values(room.players)
+    });
+
+    room.meetingStartTimeout = setTimeout(() => {
+      if (!room.started || !room.meetingActive) return;
+      io.to(room.code).emit("voteTimerUpdate", room.voteTimeLeft);
+
+      room.voteInterval = setInterval(() => {
+        if (!room.started || !room.meetingActive) {
+          clearInterval(room.voteInterval);
+          return;
+        }
+        room.voteTimeLeft -= 1;
+        io.to(room.code).emit("voteTimerUpdate", Math.max(0, room.voteTimeLeft));
+
+        if (room.voteTimeLeft <= 0) {
+          finalizeMeeting(room, true);
+        }
+      }, 1000);
+    }, 1800);
   });
 
   socket.on("votePlayer", ({ targetId } = {}) => {
     const room = rooms[socket.roomCode];
     if (!room || !room.started || !room.meetingActive) return;
     const voter = room.players[socket.id];
-    if (!voter || !voter.alive || room.meetingVotes[socket.id]) return;
+    if (!voter || voter.alive === false || room.meetingVotes[socket.id]) return;
 
     room.meetingVotes[socket.id] = targetId || "SKIP";
     io.to(room.code).emit("voteUpdate", room.meetingVotes);
 
-    const alivePlayers = Object.values(room.players).filter((p) => p.alive);
+    const alivePlayers = Object.values(room.players).filter((p) => p.alive !== false);
     if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
-      const counts = {};
-      Object.values(room.meetingVotes).forEach((v) => {
-        if (v && v !== "SKIP") {
-          counts[v] = (counts[v] || 0) + 1;
-        }
-      });
-
-      let topId = null;
-      let maxVotes = 0;
-      let tie = false;
-
-      Object.entries(counts).forEach(([id, c]) => {
-        if (c > maxVotes) {
-          maxVotes = c;
-          topId = id;
-          tie = false;
-        } else if (c === maxVotes) {
-          tie = true;
-        }
-      });
-
-      room.meetingActive = false;
-      room.meetingVotes = {};
-
-      if (!tie && topId && room.players[topId]) {
-        room.players[topId].alive = false;
-        const ejectedName = room.players[topId].name;
-        io.to(room.code).emit("playerEjected", {
-          ejectedId: topId,
-          ejectedName,
-          message: `${ejectedName} en çok oyu alarak (${maxVotes} oy) elendi!`
-        });
-        checkWinConditions(room);
-      } else {
-        io.to(room.code).emit("playerEjected", {
-          ejectedId: null,
-          ejectedName: null,
-          message: "Oylar eşit çıktı veya pas geçildi; kimse elenmedi."
-        });
-      }
+      finalizeMeeting(room, false);
     }
   });
 
@@ -329,7 +383,7 @@ io.on("connection", (socket) => {
     const room = rooms[socket.roomCode];
     if (!room || !room.started || room.meetingActive) return;
     const p = room.players[socket.id];
-    if (!p || !p.alive || p.role !== "survivor") return;
+    if (!p || p.alive === false || p.role !== "survivor") return;
 
     const allDone = room.tasks.length > 0 && room.tasks.every((t) => t.done);
     if (!allDone) return;
@@ -349,6 +403,7 @@ io.on("connection", (socket) => {
     const remaining = Object.values(room.players);
 
     if (remaining.length === 0) {
+      clearMeetingTimers(room);
       if (room.timerInterval) clearInterval(room.timerInterval);
       delete rooms[code];
       return;
@@ -360,15 +415,9 @@ io.on("connection", (socket) => {
 
     if (room.started) {
       if (room.meetingActive) {
-        const alivePlayers = remaining.filter((p) => p.alive);
+        const alivePlayers = remaining.filter((p) => p.alive !== false);
         if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
-          room.meetingActive = false;
-          room.meetingVotes = {};
-          io.to(code).emit("playerEjected", {
-            ejectedId: null,
-            ejectedName: null,
-            message: "Bir oyuncu ayrıldığı için toplantı kapatıldı."
-          });
+          finalizeMeeting(room, false);
         }
       }
       checkWinConditions(room);
