@@ -73,11 +73,25 @@ function getLobbyPayload(room) {
   };
 }
 
+function getVoteStatePayload(room) {
+  const alivePlayers = Object.values(room.players)
+    .filter((p) => p.alive !== false)
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      alive: true
+    }));
+
+  return {
+    votes: { ...room.meetingVotes },
+    alivePlayers,
+    voteTimeLeft: Math.max(0, room.voteTimeLeft),
+    votedCount: Object.keys(room.meetingVotes).length,
+    totalAlive: alivePlayers.length
+  };
+}
+
 function clearMeetingTimers(room) {
-  if (room.meetingStartTimeout) {
-    clearTimeout(room.meetingStartTimeout);
-    room.meetingStartTimeout = null;
-  }
   if (room.voteInterval) {
     clearInterval(room.voteInterval);
     room.voteInterval = null;
@@ -150,6 +164,7 @@ function finalizeMeeting(room, timedOut = false) {
       ejectedId: topId,
       ejectedName,
       votes: finalVotes,
+      players: Object.values(room.players),
       message: `${ejectedName} en çok oyu alarak (${maxVotes} oy) elendi!`
     });
     checkWinConditions(room);
@@ -158,6 +173,7 @@ function finalizeMeeting(room, timedOut = false) {
       ejectedId: null,
       ejectedName: null,
       votes: finalVotes,
+      players: Object.values(room.players),
       message: timedOut
         ? "30 saniyelik oylama süresi doldu; kimse elenmedi."
         : "Oylar eşit çıktı veya pas geçildi; kimse elenmedi."
@@ -180,7 +196,6 @@ io.on("connection", (socket) => {
       tasks: [],
       meetingActive: false,
       meetingVotes: {},
-      meetingStartTimeout: null,
       voteInterval: null,
       timerInterval: null,
       players: {}
@@ -342,26 +357,21 @@ io.on("connection", (socket) => {
     io.to(room.code).emit("emergencyMeeting", {
       callerName: caller.name,
       voteDuration: VOTE_DURATION,
-      players: Object.values(room.players)
+      ...getVoteStatePayload(room)
     });
 
-    room.meetingStartTimeout = setTimeout(() => {
-      if (!room.started || !room.meetingActive) return;
-      io.to(room.code).emit("voteTimerUpdate", room.voteTimeLeft);
+    room.voteInterval = setInterval(() => {
+      if (!room.started || !room.meetingActive) {
+        clearInterval(room.voteInterval);
+        return;
+      }
+      room.voteTimeLeft -= 1;
+      io.to(room.code).emit("voteTimerUpdate", Math.max(0, room.voteTimeLeft));
 
-      room.voteInterval = setInterval(() => {
-        if (!room.started || !room.meetingActive) {
-          clearInterval(room.voteInterval);
-          return;
-        }
-        room.voteTimeLeft -= 1;
-        io.to(room.code).emit("voteTimerUpdate", Math.max(0, room.voteTimeLeft));
-
-        if (room.voteTimeLeft <= 0) {
-          finalizeMeeting(room, true);
-        }
-      }, 1000);
-    }, 1800);
+      if (room.voteTimeLeft <= 0) {
+        finalizeMeeting(room, true);
+      }
+    }, 1000);
   });
 
   socket.on("votePlayer", ({ targetId } = {}) => {
@@ -371,7 +381,7 @@ io.on("connection", (socket) => {
     if (!voter || voter.alive === false || room.meetingVotes[socket.id]) return;
 
     room.meetingVotes[socket.id] = targetId || "SKIP";
-    io.to(room.code).emit("voteUpdate", room.meetingVotes);
+    io.to(room.code).emit("voteUpdate", getVoteStatePayload(room));
 
     const alivePlayers = Object.values(room.players).filter((p) => p.alive !== false);
     if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
@@ -400,6 +410,7 @@ io.on("connection", (socket) => {
     if (!room || !room.players[socket.id]) return;
 
     delete room.players[socket.id];
+    delete room.meetingVotes[socket.id];
     const remaining = Object.values(room.players);
 
     if (remaining.length === 0) {
@@ -415,6 +426,7 @@ io.on("connection", (socket) => {
 
     if (room.started) {
       if (room.meetingActive) {
+        io.to(code).emit("voteUpdate", getVoteStatePayload(room));
         const alivePlayers = remaining.filter((p) => p.alive !== false);
         if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
           finalizeMeeting(room, false);
