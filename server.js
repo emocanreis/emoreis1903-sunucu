@@ -51,27 +51,60 @@ function findRoomBySocket(socket) {
     socket.join(found.code);
     return found;
   }
+  const activeRooms = Object.values(rooms).filter((r) => r.started);
+  if (activeRooms.length === 1) {
+    const onlyRoom = activeRooms[0];
+    socket.roomCode = onlyRoom.code;
+    socket.join(onlyRoom.code);
+    if (!onlyRoom.players[socket.id]) {
+      onlyRoom.players[socket.id] = {
+        id: socket.id,
+        name: "Oyuncu",
+        role: "survivor",
+        alive: true,
+        x: WORLD_W / 2,
+        y: WORLD_H / 2,
+        aim: 0
+      };
+    }
+    return onlyRoom;
+  }
   return null;
 }
 
-function emitToRoom(room, eventName, payload) {
+function broadcastToAllRoomParticipants(room, eventName, payload) {
   if (!room) return;
   io.to(room.code).emit(eventName, payload);
+
+  const sentIds = new Set();
   const roomSockets = io.sockets.adapter.rooms.get(room.code);
   if (roomSockets) {
     for (const sid of roomSockets) {
-      const targetSocket = io.sockets.sockets.get(sid);
-      if (targetSocket) {
-        targetSocket.emit(eventName, payload);
+      const s = io.sockets.sockets.get(sid);
+      if (s && !sentIds.has(sid)) {
+        s.emit(eventName, payload);
+        sentIds.add(sid);
       }
     }
   }
+
   Object.keys(room.players || {}).forEach((pid) => {
-    const targetSocket = io.sockets.sockets.get(pid);
-    if (targetSocket) {
-      targetSocket.emit(eventName, payload);
+    const s = io.sockets.sockets.get(pid);
+    if (s && !sentIds.has(pid)) {
+      s.join(room.code);
+      s.emit(eventName, payload);
+      sentIds.add(pid);
     }
   });
+
+  if (sentIds.size <= 1) {
+    for (const [sid, s] of io.sockets.sockets.entries()) {
+      if (!sentIds.has(sid)) {
+        s.emit(eventName, payload);
+        sentIds.add(sid);
+      }
+    }
+  }
 }
 
 function sanitizeImpostorCount(rawCount, playerCount) {
@@ -157,7 +190,7 @@ function endMatch(room, reason) {
     clearInterval(room.timerInterval);
     room.timerInterval = null;
   }
-  emitToRoom(room, "matchEnded", { reason });
+  broadcastToAllRoomParticipants(room, "matchEnded", { reason });
 }
 
 function checkWinConditions(room) {
@@ -209,7 +242,7 @@ function finalizeMeeting(room, timedOut = false) {
   if (!tie && topId && room.players[topId]) {
     room.players[topId].alive = false;
     const ejectedName = room.players[topId].name;
-    emitToRoom(room, "playerEjected", {
+    broadcastToAllRoomParticipants(room, "playerEjected", {
       ejectedId: topId,
       ejectedName,
       votes: finalVotes,
@@ -218,7 +251,7 @@ function finalizeMeeting(room, timedOut = false) {
     });
     checkWinConditions(room);
   } else {
-    emitToRoom(room, "playerEjected", {
+    broadcastToAllRoomParticipants(room, "playerEjected", {
       ejectedId: null,
       ejectedName: null,
       votes: finalVotes,
@@ -238,7 +271,7 @@ function startEmergencyForRoom(room, callerName) {
   });
 
   if (room.meetingActive) {
-    emitToRoom(room, "emergencyMeeting", {
+    broadcastToAllRoomParticipants(room, "emergencyMeeting", {
       callerName: callerName || "Bir oyuncu",
       voteDuration: VOTE_DURATION,
       ...getVoteStatePayload(room)
@@ -257,7 +290,7 @@ function startEmergencyForRoom(room, callerName) {
     ...getVoteStatePayload(room)
   };
 
-  emitToRoom(room, "emergencyMeeting", meetingPayload);
+  broadcastToAllRoomParticipants(room, "emergencyMeeting", meetingPayload);
 
   room.voteInterval = setInterval(() => {
     if (!room.started || !room.meetingActive) {
@@ -265,7 +298,7 @@ function startEmergencyForRoom(room, callerName) {
       return;
     }
     room.voteTimeLeft -= 1;
-    emitToRoom(room, "voteTimerUpdate", Math.max(0, room.voteTimeLeft));
+    broadcastToAllRoomParticipants(room, "voteTimerUpdate", Math.max(0, room.voteTimeLeft));
 
     if (room.voteTimeLeft <= 0) {
       finalizeMeeting(room, true);
@@ -307,14 +340,14 @@ io.on("connection", (socket) => {
 
     socket.join(code);
     socket.roomCode = code;
-    emitToRoom(rooms[code], "lobbyUpdate", getLobbyPayload(rooms[code]));
+    broadcastToAllRoomParticipants(rooms[code], "lobbyUpdate", getLobbyPayload(rooms[code]));
   });
 
   socket.on("setImpostorCount", (count) => {
     const room = findRoomBySocket(socket);
     if (!room || room.hostId !== socket.id || room.started) return;
     room.impostorCount = Math.max(1, Math.min(3, Number(count) || 1));
-    emitToRoom(room, "lobbyUpdate", getLobbyPayload(room));
+    broadcastToAllRoomParticipants(room, "lobbyUpdate", getLobbyPayload(room));
   });
 
   socket.on("joinRoom", ({ code, name } = {}) => {
@@ -342,7 +375,7 @@ io.on("connection", (socket) => {
 
     socket.join(cleanCode);
     socket.roomCode = cleanCode;
-    emitToRoom(room, "lobbyUpdate", getLobbyPayload(room));
+    broadcastToAllRoomParticipants(room, "lobbyUpdate", getLobbyPayload(room));
   });
 
   socket.on("startMatch", (payload = {}) => {
@@ -388,14 +421,14 @@ io.on("connection", (socket) => {
       if (!room.started || room.meetingActive) return;
 
       room.timeLeft -= 1;
-      emitToRoom(room, "timeUpdate", room.timeLeft);
+      broadcastToAllRoomParticipants(room, "timeUpdate", room.timeLeft);
 
       if (room.timeLeft <= 0) {
         endMatch(room, "Süre doldu! İmpostorlar kazandı!");
       }
     }, 1000);
 
-    emitToRoom(room, "matchStarted", {
+    broadcastToAllRoomParticipants(room, "matchStarted", {
       players: Object.values(room.players),
       tasks: room.tasks,
       timeLeft: room.timeLeft,
@@ -435,10 +468,10 @@ io.on("connection", (socket) => {
     if (!task || task.done) return;
 
     task.done = true;
-    emitToRoom(room, "taskUpdated", room.tasks);
+    broadcastToAllRoomParticipants(room, "taskUpdated", room.tasks);
 
     if (room.tasks.length > 0 && room.tasks.every((t) => t.done)) {
-      emitToRoom(room, "timeUpdate", room.timeLeft);
+      broadcastToAllRoomParticipants(room, "timeUpdate", room.timeLeft);
     }
   });
 
@@ -454,7 +487,7 @@ io.on("connection", (socket) => {
     if (dist > 75) return;
 
     victim.alive = false;
-    emitToRoom(room, "playerKilled", { victimId: victim.id });
+    broadcastToAllRoomParticipants(room, "playerKilled", { victimId: victim.id });
     checkWinConditions(room);
   });
 
@@ -491,7 +524,7 @@ io.on("connection", (socket) => {
     if (voter.alive === false || room.meetingVotes[socket.id]) return;
 
     room.meetingVotes[socket.id] = targetId || "SKIP";
-    emitToRoom(room, "voteUpdate", getVoteStatePayload(room));
+    broadcastToAllRoomParticipants(room, "voteUpdate", getVoteStatePayload(room));
 
     const alivePlayers = getAlivePlayersList(room);
     if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
@@ -536,7 +569,7 @@ io.on("connection", (socket) => {
 
     if (room.started) {
       if (room.meetingActive) {
-        emitToRoom(room, "voteUpdate", getVoteStatePayload(room));
+        broadcastToAllRoomParticipants(room, "voteUpdate", getVoteStatePayload(room));
         const alivePlayers = remaining.filter((p) => p.alive !== false);
         if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
           finalizeMeeting(room, false);
@@ -544,7 +577,7 @@ io.on("connection", (socket) => {
       }
       checkWinConditions(room);
     } else {
-      emitToRoom(room, "lobbyUpdate", getLobbyPayload(room));
+      broadcastToAllRoomParticipants(room, "lobbyUpdate", getLobbyPayload(room));
     }
   });
 });
