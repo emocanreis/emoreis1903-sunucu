@@ -117,15 +117,20 @@ function getLobbyPayload(room) {
   };
 }
 
-function getVoteStatePayload(room) {
-  const alivePlayers = Object.values(room.players)
-    .filter((p) => p.alive !== false)
-    .map((p) => ({
-      id: p.id,
-      name: p.name,
-      alive: true
-    }));
+function getAlivePlayersList(room) {
+  const all = Object.values(room.players || {});
+  const alive = all.filter((p) => p.alive !== false);
+  const source = alive.length > 0 ? alive : all;
+  return source.map((p) => ({
+    id: p.id,
+    name: p.name,
+    role: p.role || "survivor",
+    alive: true
+  }));
+}
 
+function getVoteStatePayload(room) {
+  const alivePlayers = getAlivePlayersList(room);
   return {
     votes: { ...room.meetingVotes },
     alivePlayers,
@@ -227,6 +232,11 @@ function finalizeMeeting(room, timedOut = false) {
 
 function startEmergencyForRoom(room, callerName) {
   if (!room || !room.started) return;
+
+  Object.values(room.players || {}).forEach((p) => {
+    if (typeof p.alive === "undefined") p.alive = true;
+  });
+
   if (room.meetingActive) {
     emitToRoom(room, "emergencyMeeting", {
       callerName: callerName || "Bir oyuncu",
@@ -241,11 +251,13 @@ function startEmergencyForRoom(room, callerName) {
   room.meetingVotes = {};
   room.voteTimeLeft = VOTE_DURATION;
 
-  emitToRoom(room, "emergencyMeeting", {
+  const meetingPayload = {
     callerName: callerName || "Bir oyuncu",
     voteDuration: VOTE_DURATION,
     ...getVoteStatePayload(room)
-  });
+  };
+
+  emitToRoom(room, "emergencyMeeting", meetingPayload);
 
   room.voteInterval = setInterval(() => {
     if (!room.started || !room.meetingActive) {
@@ -462,13 +474,26 @@ io.on("connection", (socket) => {
       room.meetingActive = true;
       room.voteTimeLeft = VOTE_DURATION;
     }
+
+    if (!room.players[socket.id]) {
+      room.players[socket.id] = {
+        id: socket.id,
+        name: "Oyuncu",
+        role: "survivor",
+        alive: true,
+        x: WORLD_W / 2,
+        y: WORLD_H / 2,
+        aim: 0
+      };
+    }
+
     const voter = room.players[socket.id];
-    if (!voter || voter.alive === false || room.meetingVotes[socket.id]) return;
+    if (voter.alive === false || room.meetingVotes[socket.id]) return;
 
     room.meetingVotes[socket.id] = targetId || "SKIP";
     emitToRoom(room, "voteUpdate", getVoteStatePayload(room));
 
-    const alivePlayers = Object.values(room.players).filter((p) => p.alive !== false);
+    const alivePlayers = getAlivePlayersList(room);
     if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
       finalizeMeeting(room, false);
     }
