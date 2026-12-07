@@ -41,13 +41,6 @@ function generateRoomCode() {
   return rooms[code] ? generateRoomCode() : code;
 }
 
-function sanitizeImpostorCount(rawCount, playerCount) {
-  const parsed = Number(rawCount) || 1;
-  const clamped = Math.max(1, Math.min(3, parsed));
-  if (playerCount <= 1) return 1;
-  return Math.min(clamped, playerCount - 1);
-}
-
 function createTasks() {
   const types = [];
   for (let i = 0; i < ROOM_ZONES.length; i++) {
@@ -69,13 +62,11 @@ function createTasks() {
 }
 
 function getLobbyPayload(room) {
-  const playerCount = Object.keys(room.players).length;
-  room.impostorCount = sanitizeImpostorCount(room.impostorCount, Math.max(1, playerCount));
   return {
     code: room.code,
     hostId: room.hostId,
     map: room.map,
-    impostorCount: room.impostorCount,
+    impostorCount: 1,
     players: Object.values(room.players).map((p) => ({
       id: p.id,
       name: p.name
@@ -128,11 +119,11 @@ function checkWinConditions(room) {
   const aliveSurvivors = alivePlayers.filter((p) => p.role === "survivor");
 
   if (aliveZombies.length === 0) {
-    endMatch(room, "Tüm impostorlar elendi! İnsanlar kazandı!");
+    endMatch(room, "İmpostor elendi! İnsanlar kazandı!");
     return true;
   }
   if (aliveSurvivors.length === 0) {
-    endMatch(room, "Tüm insanlar avlandı veya elendi! İmpostorlar kazandı!");
+    endMatch(room, "Tüm insanlar avlandı veya elendi! İmpostor kazandı!");
     return true;
   }
   return false;
@@ -192,7 +183,7 @@ function finalizeMeeting(room, timedOut = false) {
 }
 
 io.on("connection", (socket) => {
-  socket.on("createRoom", ({ name, map, impostorCount } = {}) => {
+  socket.on("createRoom", ({ name, map } = {}) => {
     const cleanName = (name || "Oyuncu").toString().trim().slice(0, 18) || "Oyuncu";
     const code = generateRoomCode();
 
@@ -200,7 +191,7 @@ io.on("connection", (socket) => {
       code,
       hostId: socket.id,
       map: map || "lab",
-      impostorCount: sanitizeImpostorCount(impostorCount, 1),
+      impostorCount: 1,
       started: false,
       timeLeft: MATCH_DURATION,
       voteTimeLeft: VOTE_DURATION,
@@ -225,14 +216,6 @@ io.on("connection", (socket) => {
     socket.join(code);
     socket.roomCode = code;
     io.to(code).emit("lobbyUpdate", getLobbyPayload(rooms[code]));
-  });
-
-  socket.on("setImpostorCount", (count) => {
-    const room = rooms[socket.roomCode];
-    if (!room || room.hostId !== socket.id || room.started) return;
-    const playerCount = Object.keys(room.players).length;
-    room.impostorCount = sanitizeImpostorCount(count, Math.max(1, playerCount));
-    io.to(room.code).emit("lobbyUpdate", getLobbyPayload(room));
   });
 
   socket.on("joinRoom", ({ code, name } = {}) => {
@@ -263,28 +246,18 @@ io.on("connection", (socket) => {
     io.to(cleanCode).emit("lobbyUpdate", getLobbyPayload(room));
   });
 
-  socket.on("startMatch", (payload = {}) => {
+  socket.on("startMatch", () => {
     const room = rooms[socket.roomCode];
     if (!room || room.hostId !== socket.id || room.started) return;
 
     const playerList = Object.values(room.players);
     if (playerList.length < 1) return;
 
-    if (payload && typeof payload.impostorCount !== "undefined") {
-      room.impostorCount = sanitizeImpostorCount(payload.impostorCount, playerList.length);
-    } else {
-      room.impostorCount = sanitizeImpostorCount(room.impostorCount, playerList.length);
-    }
-
-    const indices = playerList.map((_, idx) => idx);
-    for (let i = indices.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [indices[i], indices[j]] = [indices[j], indices[i]];
-    }
-    const impSet = new Set(indices.slice(0, room.impostorCount));
+    room.impostorCount = 1;
+    const impIdx = Math.floor(Math.random() * playerList.length);
 
     playerList.forEach((p, idx) => {
-      p.role = impSet.has(idx) ? "zombie" : "survivor";
+      p.role = idx === impIdx ? "zombie" : "survivor";
       p.alive = true;
       const angle = (Math.PI * 2 * idx) / Math.max(1, playerList.length);
       p.x = Math.max(80, Math.min(WORLD_W - 80, WORLD_W / 2 + Math.cos(angle) * 140));
@@ -308,7 +281,7 @@ io.on("connection", (socket) => {
       io.to(room.code).emit("timeUpdate", room.timeLeft);
 
       if (room.timeLeft <= 0) {
-        endMatch(room, "Süre doldu! İmpostorlar kazandı!");
+        endMatch(room, "Süre doldu! İmpostor kazandı!");
       }
     }, 1000);
 
@@ -316,7 +289,7 @@ io.on("connection", (socket) => {
       players: Object.values(room.players),
       tasks: room.tasks,
       timeLeft: room.timeLeft,
-      impostorCount: room.impostorCount
+      impostorCount: 1
     });
   });
 
