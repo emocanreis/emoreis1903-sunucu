@@ -192,6 +192,33 @@ function finalizeMeeting(room, timedOut = false) {
   }
 }
 
+function startEmergencyForRoom(room, callerName) {
+  if (!room || !room.started || room.meetingActive) return;
+  clearMeetingTimers(room);
+  room.meetingActive = true;
+  room.meetingVotes = {};
+  room.voteTimeLeft = VOTE_DURATION;
+
+  io.to(room.code).emit("emergencyMeeting", {
+    callerName: callerName || "Bir oyuncu",
+    voteDuration: VOTE_DURATION,
+    ...getVoteStatePayload(room)
+  });
+
+  room.voteInterval = setInterval(() => {
+    if (!room.started || !room.meetingActive) {
+      clearInterval(room.voteInterval);
+      return;
+    }
+    room.voteTimeLeft -= 1;
+    io.to(room.code).emit("voteTimerUpdate", Math.max(0, room.voteTimeLeft));
+
+    if (room.voteTimeLeft <= 0) {
+      finalizeMeeting(room, true);
+    }
+  }, 1000);
+}
+
 io.on("connection", (socket) => {
   socket.on("createRoom", ({ name, map, impostorCount } = {}) => {
     const cleanName = (name || "Oyuncu").toString().trim().slice(0, 18) || "Oyuncu";
@@ -378,38 +405,24 @@ io.on("connection", (socket) => {
   });
 
   socket.on("emergencyMeeting", () => {
-    const room = rooms[socket.roomCode];
+    let room = rooms[socket.roomCode];
+    if (!room) {
+      room = Object.values(rooms).find((r) => r.players && r.players[socket.id]);
+      if (room) socket.roomCode = room.code;
+    }
     if (!room || !room.started || room.meetingActive) return;
     const caller = room.players[socket.id];
     if (!caller || caller.alive === false) return;
 
-    clearMeetingTimers(room);
-    room.meetingActive = true;
-    room.meetingVotes = {};
-    room.voteTimeLeft = VOTE_DURATION;
-
-    io.to(room.code).emit("emergencyMeeting", {
-      callerName: caller.name,
-      voteDuration: VOTE_DURATION,
-      ...getVoteStatePayload(room)
-    });
-
-    room.voteInterval = setInterval(() => {
-      if (!room.started || !room.meetingActive) {
-        clearInterval(room.voteInterval);
-        return;
-      }
-      room.voteTimeLeft -= 1;
-      io.to(room.code).emit("voteTimerUpdate", Math.max(0, room.voteTimeLeft));
-
-      if (room.voteTimeLeft <= 0) {
-        finalizeMeeting(room, true);
-      }
-    }, 1000);
+    startEmergencyForRoom(room, caller.name);
   });
 
   socket.on("votePlayer", ({ targetId } = {}) => {
-    const room = rooms[socket.roomCode];
+    let room = rooms[socket.roomCode];
+    if (!room) {
+      room = Object.values(rooms).find((r) => r.players && r.players[socket.id]);
+      if (room) socket.roomCode = room.code;
+    }
     if (!room || !room.started || !room.meetingActive) return;
     const voter = room.players[socket.id];
     if (!voter || voter.alive === false || room.meetingVotes[socket.id]) return;
