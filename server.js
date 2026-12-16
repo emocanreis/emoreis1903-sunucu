@@ -11,8 +11,9 @@ const io = new Server(server, {
 const PORT = process.env.PORT || 3000;
 const WORLD_W = 2000;
 const WORLD_H = 1400;
-const MATCH_DURATION = 210; // 03:30
-const VOTE_DURATION = 30;   // 30 saniye oylama süresi
+const MATCH_DURATION = 120;      // 2 dakika (02:00)
+const KILL_GRACE_SECONDS = 10;   // İlk 10 saniye impostor öldüremez
+const VOTE_DURATION = 30;        // 30 saniye oylama süresi
 
 const ROOM_ZONES = [
   { x: 170, y: 210 },
@@ -96,15 +97,6 @@ function broadcastToAllRoomParticipants(room, eventName, payload) {
       sentIds.add(pid);
     }
   });
-
-  if (sentIds.size <= 1) {
-    for (const [sid, s] of io.sockets.sockets.entries()) {
-      if (!sentIds.has(sid)) {
-        s.emit(eventName, payload);
-        sentIds.add(sid);
-      }
-    }
-  }
 }
 
 function sanitizeImpostorCount(rawCount, playerCount) {
@@ -151,15 +143,14 @@ function getLobbyPayload(room) {
 }
 
 function getAlivePlayersList(room) {
-  const all = Object.values(room.players || {});
-  const alive = all.filter((p) => p.alive !== false);
-  const source = alive.length > 0 ? alive : all;
-  return source.map((p) => ({
-    id: p.id,
-    name: p.name,
-    role: p.role || "survivor",
-    alive: true
-  }));
+  return Object.values(room.players || {})
+    .filter((p) => p.alive !== false)
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      role: p.role || "survivor",
+      alive: true
+    }));
 }
 
 function getVoteStatePayload(room) {
@@ -264,20 +255,7 @@ function finalizeMeeting(room, timedOut = false) {
 }
 
 function startEmergencyForRoom(room, callerName) {
-  if (!room || !room.started) return;
-
-  Object.values(room.players || {}).forEach((p) => {
-    if (typeof p.alive === "undefined") p.alive = true;
-  });
-
-  if (room.meetingActive) {
-    broadcastToAllRoomParticipants(room, "emergencyMeeting", {
-      callerName: callerName || "Bir oyuncu",
-      voteDuration: VOTE_DURATION,
-      ...getVoteStatePayload(room)
-    });
-    return;
-  }
+  if (!room || !room.started || room.meetingActive) return;
 
   clearMeetingTimers(room);
   room.meetingActive = true;
@@ -319,6 +297,7 @@ io.on("connection", (socket) => {
       impostorCount: chosenCount,
       started: false,
       timeLeft: MATCH_DURATION,
+      killGraceLeft: KILL_GRACE_SECONDS,
       voteTimeLeft: VOTE_DURATION,
       tasks: [],
       meetingActive: false,
@@ -333,7 +312,7 @@ io.on("connection", (socket) => {
       name: cleanName,
       role: "survivor",
       alive: true,
-      x: WORLD_W / 2 - 80,
+      x: WORLD_W / 2,
       y: WORLD_H / 2,
       aim: 0
     };
@@ -368,7 +347,7 @@ io.on("connection", (socket) => {
       name: cleanName,
       role: "survivor",
       alive: true,
-      x: WORLD_W / 2 + 80,
+      x: WORLD_W / 2,
       y: WORLD_H / 2,
       aim: 0
     };
@@ -399,18 +378,19 @@ io.on("connection", (socket) => {
     }
     const impSet = new Set(indices.slice(0, finalImpostorCount));
 
+    // İmpostorlar ve insanlar aynı yerde (haritanın ortasında) doğar
     playerList.forEach((p, idx) => {
       p.role = impSet.has(idx) ? "zombie" : "survivor";
       p.alive = true;
-      const angle = (Math.PI * 2 * idx) / Math.max(1, playerList.length);
-      p.x = Math.max(80, Math.min(WORLD_W - 80, WORLD_W / 2 + Math.cos(angle) * 140));
-      p.y = Math.max(80, Math.min(WORLD_H - 80, WORLD_H / 2 + Math.sin(angle) * 140));
+      p.x = WORLD_W / 2;
+      p.y = WORLD_H / 2;
       p.aim = 0;
     });
 
     clearMeetingTimers(room);
     room.started = true;
     room.timeLeft = MATCH_DURATION;
+    room.killGraceLeft = KILL_GRACE_SECONDS;
     room.voteTimeLeft = VOTE_DURATION;
     room.tasks = createTasks();
     room.meetingActive = false;
@@ -420,11 +400,18 @@ io.on("connection", (socket) => {
     room.timerInterval = setInterval(() => {
       if (!room.started || room.meetingActive) return;
 
+      if (room.killGraceLeft > 0) {
+        room.killGraceLeft -= 1;
+      }
       room.timeLeft -= 1;
-      broadcastToAllRoomParticipants(room, "timeUpdate", room.timeLeft);
+
+      broadcastToAllRoomParticipants(room, "timeUpdate", {
+        timeLeft: Math.max(0, room.timeLeft),
+        killGraceLeft: Math.max(0, room.killGraceLeft)
+      });
 
       if (room.timeLeft <= 0) {
-        endMatch(room, "Süre doldu! İmpostorlar kazandı!");
+        endMatch(room, "2 dakikalık süre doldu! İmpostorlar kazandı!");
       }
     }, 1000);
 
@@ -432,6 +419,7 @@ io.on("connection", (socket) => {
       players: Object.values(room.players),
       tasks: room.tasks,
       timeLeft: room.timeLeft,
+      killGraceLeft: room.killGraceLeft,
       impostorCount: finalImpostorCount
     });
   });
@@ -469,15 +457,17 @@ io.on("connection", (socket) => {
 
     task.done = true;
     broadcastToAllRoomParticipants(room, "taskUpdated", room.tasks);
-
-    if (room.tasks.length > 0 && room.tasks.every((t) => t.done)) {
-      broadcastToAllRoomParticipants(room, "timeUpdate", room.timeLeft);
-    }
   });
 
   socket.on("killPlayer", (victimId) => {
     const room = findRoomBySocket(socket);
     if (!room || !room.started || room.meetingActive) return;
+    // İlk 10 saniye boyunca impostorlar insanları öldüremez
+    if (room.killGraceLeft > 0) {
+      socket.emit("killBlocked", { secondsLeft: room.killGraceLeft });
+      return;
+    }
+
     const killer = room.players[socket.id];
     const victim = room.players[victimId];
     if (!killer || !victim || killer.alive === false || victim.alive === false) return;
@@ -493,41 +483,29 @@ io.on("connection", (socket) => {
 
   socket.on("emergencyMeeting", () => {
     const room = findRoomBySocket(socket);
-    if (!room || !room.started) return;
+    if (!room || !room.started || room.meetingActive) return;
     const caller = room.players[socket.id];
-    if (caller && caller.alive === false) return;
+    if (!caller || caller.alive === false) return;
 
-    startEmergencyForRoom(room, caller ? caller.name : "Bir oyuncu");
+    startEmergencyForRoom(room, caller.name || "Bir oyuncu");
   });
 
   socket.on("votePlayer", ({ targetId } = {}) => {
     const room = findRoomBySocket(socket);
-    if (!room || !room.started) return;
-    if (!room.meetingActive) {
-      room.meetingActive = true;
-      room.voteTimeLeft = VOTE_DURATION;
-    }
-
-    if (!room.players[socket.id]) {
-      room.players[socket.id] = {
-        id: socket.id,
-        name: "Oyuncu",
-        role: "survivor",
-        alive: true,
-        x: WORLD_W / 2,
-        y: WORLD_H / 2,
-        aim: 0
-      };
-    }
+    if (!room || !room.started || !room.meetingActive) return;
 
     const voter = room.players[socket.id];
-    if (voter.alive === false || room.meetingVotes[socket.id]) return;
+    // Ölüler oy kullanamaz; her canlı oyuncu 1 toplantıda yalnızca 1 defa oy kullanabilir
+    if (!voter || voter.alive === false || room.meetingVotes[socket.id]) return;
 
-    room.meetingVotes[socket.id] = targetId || "SKIP";
+    const validTarget = targetId === "SKIP" || (room.players[targetId] && room.players[targetId].alive !== false);
+    if (!validTarget) return;
+
+    room.meetingVotes[socket.id] = targetId;
     broadcastToAllRoomParticipants(room, "voteUpdate", getVoteStatePayload(room));
 
     const alivePlayers = getAlivePlayersList(room);
-    if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
+    if (alivePlayers.length > 0 && Object.keys(room.meetingVotes).length >= alivePlayers.length) {
       finalizeMeeting(room, false);
     }
   });
@@ -570,8 +548,8 @@ io.on("connection", (socket) => {
     if (room.started) {
       if (room.meetingActive) {
         broadcastToAllRoomParticipants(room, "voteUpdate", getVoteStatePayload(room));
-        const alivePlayers = remaining.filter((p) => p.alive !== false);
-        if (Object.keys(room.meetingVotes).length >= alivePlayers.length) {
+        const alivePlayers = getAlivePlayersList(room);
+        if (alivePlayers.length > 0 && Object.keys(room.meetingVotes).length >= alivePlayers.length) {
           finalizeMeeting(room, false);
         }
       }
