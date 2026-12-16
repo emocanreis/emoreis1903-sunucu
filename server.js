@@ -26,7 +26,6 @@ const ROOM_ZONES = [
 ];
 
 const TASK_POOL = ["wire", "key", "volt", "leak", "code"];
-
 const rooms = {};
 
 app.get("/", (req, res) => {
@@ -296,6 +295,7 @@ io.on("connection", (socket) => {
       map: map || "lab",
       impostorCount: chosenCount,
       started: false,
+      matchStartTime: 0,
       timeLeft: MATCH_DURATION,
       killGraceLeft: KILL_GRACE_SECONDS,
       voteTimeLeft: VOTE_DURATION,
@@ -378,7 +378,7 @@ io.on("connection", (socket) => {
     }
     const impSet = new Set(indices.slice(0, finalImpostorCount));
 
-    // İmpostorlar ve insanlar aynı yerde (haritanın ortasında) doğar
+    // İmpostorlar ve insanlar aynı yerde doğar
     playerList.forEach((p, idx) => {
       p.role = impSet.has(idx) ? "zombie" : "survivor";
       p.alive = true;
@@ -389,6 +389,7 @@ io.on("connection", (socket) => {
 
     clearMeetingTimers(room);
     room.started = true;
+    room.matchStartTime = Date.now();
     room.timeLeft = MATCH_DURATION;
     room.killGraceLeft = KILL_GRACE_SECONDS;
     room.voteTimeLeft = VOTE_DURATION;
@@ -400,14 +401,13 @@ io.on("connection", (socket) => {
     room.timerInterval = setInterval(() => {
       if (!room.started || room.meetingActive) return;
 
-      if (room.killGraceLeft > 0) {
-        room.killGraceLeft -= 1;
-      }
-      room.timeLeft -= 1;
+      const elapsedSec = Math.floor((Date.now() - room.matchStartTime) / 1000);
+      room.killGraceLeft = Math.max(0, KILL_GRACE_SECONDS - elapsedSec);
+      room.timeLeft = Math.max(0, MATCH_DURATION - elapsedSec);
 
       broadcastToAllRoomParticipants(room, "timeUpdate", {
-        timeLeft: Math.max(0, room.timeLeft),
-        killGraceLeft: Math.max(0, room.killGraceLeft)
+        timeLeft: room.timeLeft,
+        killGraceLeft: room.killGraceLeft
       });
 
       if (room.timeLeft <= 0) {
@@ -462,22 +462,28 @@ io.on("connection", (socket) => {
   socket.on("killPlayer", (victimId) => {
     const room = findRoomBySocket(socket);
     if (!room || !room.started || room.meetingActive) return;
-    // İlk 10 saniye boyunca impostorlar insanları öldüremez
-    if (room.killGraceLeft > 0) {
-      socket.emit("killBlocked", { secondsLeft: room.killGraceLeft });
+
+    const elapsedSec = room.matchStartTime ? Math.floor((Date.now() - room.matchStartTime) / 1000) : KILL_GRACE_SECONDS;
+    const graceLeft = Math.max(0, KILL_GRACE_SECONDS - elapsedSec);
+    if (graceLeft > 0) {
+      socket.emit("killBlocked", { secondsLeft: graceLeft });
       return;
     }
 
     const killer = room.players[socket.id];
     const victim = room.players[victimId];
-    if (!killer || !victim || killer.alive === false || victim.alive === false) return;
-    if (killer.role !== "zombie" || victim.role !== "survivor") return;
+    if (!killer || !victim) return;
+    if (killer.alive === false || victim.alive === false) return;
+    if (killer.role !== "zombie") return;
 
     const dist = Math.hypot(killer.x - victim.x, killer.y - victim.y);
-    if (dist > 75) return;
+    if (dist > 110) return;
 
     victim.alive = false;
-    broadcastToAllRoomParticipants(room, "playerKilled", { victimId: victim.id });
+    broadcastToAllRoomParticipants(room, "playerKilled", {
+      victimId: victim.id,
+      victimName: victim.name
+    });
     checkWinConditions(room);
   });
 
@@ -495,7 +501,6 @@ io.on("connection", (socket) => {
     if (!room || !room.started || !room.meetingActive) return;
 
     const voter = room.players[socket.id];
-    // Ölüler oy kullanamaz; her canlı oyuncu 1 toplantıda yalnızca 1 defa oy kullanabilir
     if (!voter || voter.alive === false || room.meetingVotes[socket.id]) return;
 
     const validTarget = targetId === "SKIP" || (room.players[targetId] && room.players[targetId].alive !== false);
